@@ -39,3 +39,9 @@ generated/
 *.tmp
 *.bak
 bin/
+
+# Game data (local only, do not distribute via git)
+C64-GAMES.zip
+games/
+build-c64-*/
+build.ninja

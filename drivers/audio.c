@@ -107,11 +107,16 @@ static uint32_t *g_pwm_dma_buf = NULL;
 static uint32_t g_pwm_dma_count = 0;
 static bool g_pwm_dma_active = false;
 #ifdef BOARD_PC
-// PCp2: right GPIO27 = slice 5 B, left GPIO28 = slice 6 A. The two pins are on
-// different slices, so a second DMA channel feeds the left slice from the same
-// buffer (its CC low half = channel A = left, same packing as on M1/M2).
+// PC (Olimex RP2350PC): with the proven audio wiring L=GP26 / R=GP27 both
+// pins sit on the SAME PWM slice (13: GP26=13A, GP27=13B), so the single-DMA
+// path below drives stereo via the 32-bit CC register (low16=A=L, high16=B=R)
+// and this second-channel block stays disabled.
+// The extra DMA channel is only needed when the two pins land on DIFFERENT
+// PWM slices (e.g. the old upstream wiring L=28/R=27 -> slices 14/13).
+#if (PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2)
 static int g_pwm_dma_chan2 = -1;
 static uint g_pwm_slice2 = 0;
+#endif
 #endif
 #endif
 
@@ -141,7 +146,7 @@ void i2s_init(i2s_config_t *config) {
     pwm_set_chan_level(g_pwm_slice, PWM_CHAN_B, PWM_WRAP >> 1);
     pwm_set_enabled(g_pwm_slice, true);
 
-#ifdef BOARD_PC
+#if defined(BOARD_PC) && ((PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2))
     g_pwm_slice2 = pwm_gpio_to_slice_num(PWM_LEFT_PIN);
     pwm_init(g_pwm_slice2, &pcfg, false);
     pwm_set_chan_level(g_pwm_slice2, PWM_CHAN_A, PWM_WRAP >> 1);
@@ -179,7 +184,7 @@ void i2s_init(i2s_config_t *config) {
         g_pwm_dma_count,
         false
     );
-#ifdef BOARD_PC
+#if defined(BOARD_PC) && ((PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2))
     g_pwm_dma_chan2 = dma_claim_unused_channel(true);
     dma_channel_config dcfg2 = dma_channel_get_default_config(g_pwm_dma_chan2);
     channel_config_set_transfer_data_size(&dcfg2, DMA_SIZE_32);
@@ -349,7 +354,7 @@ void pwm_dma_write_count(const int16_t *samples,
     // Дождаться завершения предыдущего DMA
     if (g_pwm_dma_active) {
         dma_channel_wait_for_finish_blocking(g_pwm_dma_chan);
-#ifdef BOARD_PC
+#if defined(BOARD_PC) && ((PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2))
         dma_channel_wait_for_finish_blocking(g_pwm_dma_chan2);
 #endif
         g_pwm_dma_active = false;
@@ -374,7 +379,7 @@ void pwm_dma_write_count(const int16_t *samples,
 
     dma_channel_set_read_addr(g_pwm_dma_chan, g_pwm_dma_buf, false);
     dma_channel_set_trans_count(g_pwm_dma_chan, g_pwm_dma_count, false);
-#ifdef BOARD_PC
+#if defined(BOARD_PC) && ((PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2))
     dma_channel_set_read_addr(g_pwm_dma_chan2, g_pwm_dma_buf, false);
     dma_channel_set_trans_count(g_pwm_dma_chan2, g_pwm_dma_count, false);
     dma_start_channel_mask((1u << g_pwm_dma_chan) | (1u << g_pwm_dma_chan2));
@@ -538,7 +543,7 @@ void audio_shutdown(void) {
         dma_channel_abort(g_pwm_dma_chan);
         dma_channel_unclaim(g_pwm_dma_chan);
         g_pwm_dma_chan = -1;
-#ifdef BOARD_PC
+#if defined(BOARD_PC) && ((PWM_LEFT_PIN / 2) != (PWM_RIGHT_PIN / 2))
         dma_channel_abort(g_pwm_dma_chan2);
         dma_channel_unclaim(g_pwm_dma_chan2);
         g_pwm_dma_chan2 = -1;

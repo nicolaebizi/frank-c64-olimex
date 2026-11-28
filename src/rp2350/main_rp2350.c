@@ -191,9 +191,11 @@ static void __no_inline_not_in_flash_func(init_clocks)(void) {
 }
 
 static void __no_inline_not_in_flash_func(init_stdio)(void) {
-#if ENABLE_DEBUG_LOGS
-    // Initialize stdio AFTER clock is stable
+    // Initialize stdio AFTER clock is stable. Always initialize stdio so the
+    // debug UART console is live (BOARD_PC/Olimex RP2350PC: GP0/GP1 = UEXT1)
+    // even when verbose debug logging is disabled at build time.
     stdio_init_all();
+#if ENABLE_DEBUG_LOGS
     // Startup delay for USB serial console
     for (int i = 0; i < 8; i++) {
         sleep_ms(500);
@@ -227,8 +229,8 @@ static void __no_inline_not_in_flash_func(init_stdio)(void) {
     printf("Board variant: %s\n",
 #ifdef BOARD_M1
            "M1"
-#elif BOARD_PC
-           "PC"
+#elif defined(BOARD_PC)
+           "PC (Olimex RP2350PC)"
 #else
            "M2"
 #endif

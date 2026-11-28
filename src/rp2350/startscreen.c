@@ -444,7 +444,7 @@ int startscreen_show(startscreen_info_t *info) {
 
 #ifdef PSRAM_MAX_FREQ_MHZ
     snprintf(line, sizeof(line), "PSRAM: %lu MHz", (unsigned long)info->psram_mhz);
-    draw_centered_shadow(line, text_y, line, COLOR_TEXT_WHITE);
+    draw_centered_shadow(text_y, line, COLOR_TEXT_WHITE);
     text_y += LINE_HEIGHT + 2;
 #endif
 

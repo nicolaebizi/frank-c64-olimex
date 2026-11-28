@@ -108,6 +108,8 @@ public:
 	void NewPrefs(const Prefs *prefs);
 	void MountDrive8(bool emul_1541_proc, const char * path);
 	void UnmountDrive8();
+	void MountDrive9(const char * path);			// RP2350: mount disk image as device 9 (DOS-level)
+	void UnmountDrive9();							// RP2350: unmount device 9
 	void MountDrive1(const char * path = nullptr);
 	void InsertCartridge(const std::string & path);
 

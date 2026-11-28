@@ -66,7 +66,7 @@ int disk_ui_get_state(void);
 // Action selection
 void disk_ui_action_up(void);
 void disk_ui_action_down(void);
-int disk_ui_get_action(void);  // 0=Load, 1=Mount
+int disk_ui_get_action(void);  // 0=Load, 1=Mount (drive 8), 2=Mount 9 (drive 9)
 void disk_ui_confirm_action(void);
 void disk_ui_cancel_action(void);
 

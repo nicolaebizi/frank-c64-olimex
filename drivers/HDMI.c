@@ -101,7 +101,23 @@ static uint32_t* DMA_BUF_ADDR[2];
 
 //ДМА палитра для конвертации
 //в хвосте этой памяти выделяется dma_data
-alignas(4096) uint32_t conv_color[1224];
+//
+// Conversion table geometry:
+// M1/M2/Z0: one color entry = 16 bytes = 4 words (2 x 64-bit TMDS symbols),
+//        table base 4KiB-aligned, X holds (base >> 12).
+// BOARD_PC (Olimex RP2350PC): one color entry = 32 bytes = 8 words
+//        (5 used: 2 symbols x 10 fields x 8 bits = 160 bits), table base
+//        8KiB-aligned, X holds (base >> 13).
+#ifdef BOARD_PC
+#define CONV_WORDS_PER_COLOR 8
+#define CONV_TABLE_ALIGN 8192
+#else
+#define CONV_WORDS_PER_COLOR 4
+#define CONV_TABLE_ALIGN 4096
+#endif
+#define CONV_TABLE_WORDS (256 * CONV_WORDS_PER_COLOR)
+
+alignas(CONV_TABLE_ALIGN) uint32_t conv_color[CONV_TABLE_WORDS + 200];
 
 //индекс, проверяющий зависание
 static uint32_t irq_inx = 0;
@@ -168,6 +184,27 @@ void hdmi_resume(void) {
 #define BASE_HDMI_CTRL_INX (240)
 //программа конвертации адреса
 
+// Address-conversion program. Derivation for BOARD_PC (Olimex):
+// color table stride is 32 bytes (8 words, 5 used); the table base is
+// 8KiB-aligned: X holds (table_base >> 13) packed as 19 bits, so the produced
+// word address is (X << 13) | (color_index << 5).
+// IN right-shift inserts the source's low bits at the ISR MSB: "in osr, 8"
+// puts the color byte at ISR[31:24], then "in x, 19" shifts ISR right by 19
+// and inserts X[18:0] at ISR[31:13] -> ISR = (X<<13)|(byte<<5).
+// (Calibrated on the original M1/M2 program: in osr,8 + in x,20 yields
+// ISR = (X<<12)|(byte<<4).)
+// Encoding of "in x, 19": 0x4000 | (1<<5 /*src X*/) | 19 = 0x4033.
+// NOTE: 0x4053 would be "in y, 19" (src field bits[7:5] = 2 = Y) - wrong.
+#ifdef BOARD_PC
+uint16_t pio_program_instructions_conv_HDMI[] = {
+    //         //     .wrap_target
+    0x80a0, //  0: pull   block
+    0x40e8, //  1: in     osr, 8
+    0x4033, //  2: in     x, 19
+    0x8020, //  3: push   block
+    //     .wrap
+};
+#else
 uint16_t pio_program_instructions_conv_HDMI[] = {
     //         //     .wrap_target
     0x80a0, //  0: pull   block
@@ -176,6 +213,7 @@ uint16_t pio_program_instructions_conv_HDMI[] = {
     0x8020, //  3: push   block
     //     .wrap
 };
+#endif
 
 
 const struct pio_program pio_program_conv_addr_HDMI = {
@@ -185,6 +223,31 @@ const struct pio_program pio_program_conv_addr_HDMI = {
 };
 
 //программа видеовывода
+// PIO instruction encoding (see pico-sdk pio_instructions.h):
+//   opcode OUT=011 [15:13] | delay/side-set [12:8] | dst [7:5] | bit count [4:0]
+// BOARD_PC (Olimex): 10 x "out pins, 8" with NO side-set and NO delay:
+//   pio_encode_out(pio_pins, 8) = 0x6000 | (0 << 5) | 8 = 0x6008 (delay 0).
+// The old M1/M2 program carried the clock on side-set bits [12:11]
+// (0x7006 = out pins,6 side 2, 0x6806 = out pins,6 side 1). For BOARD_PC the
+// clock pair is instead embedded in the 8-bit serialized field (bits 2/3),
+// so the side-set is removed entirely and every instruction runs in a single
+// PIO cycle, like before.
+// NOTE: 0x7008 (as once planned) would decode with sideset=0 as DELAY=16
+// (17 cycles per instruction) -> wrong pixel clock; 0x6008 is correct.
+#ifdef BOARD_PC
+static const uint16_t instructions_PIO_HDMI[] = {
+    0x6008, //  0: out    pins, 8
+    0x6008, //  1: out    pins, 8
+    0x6008, //  2: out    pins, 8
+    0x6008, //  3: out    pins, 8
+    0x6008, //  4: out    pins, 8
+    0x6008, //  5: out    pins, 8
+    0x6008, //  6: out    pins, 8
+    0x6008, //  7: out    pins, 8
+    0x6008, //  8: out    pins, 8
+    0x6008, //  9: out    pins, 8
+};
+#else
 static const uint16_t instructions_PIO_HDMI[] = {
     0x7006, //  0: out    pins, 6         side 2
     0x7006, //  1: out    pins, 6         side 2
@@ -197,6 +260,7 @@ static const uint16_t instructions_PIO_HDMI[] = {
     0x6806, //  8: out    pins, 6         side 1
     0x6806, //  9: out    pins, 6         side 1
 };
+#endif
 
 static const struct pio_program program_PIO_HDMI = {
     .instructions = instructions_PIO_HDMI,
@@ -204,18 +268,107 @@ static const struct pio_program program_PIO_HDMI = {
     .origin = -1,
 };
 
+#ifdef BOARD_PC
+// BOARD_PC (Olimex RP2350PC) rework: the video serializer uses "out pins, 8"
+// on pins 12..19 with NO side-set; the clock pair is embedded in the
+// serialized data stream.
+// 8-bit field layout (bit0 -> pin 12 ... bit7 -> pin 19):
+//   bit0/1 = D0 pair (12/13)  -> TMDS lane 0 = blue
+//   bit2/3 = CK pair (14/15)  -> pixel clock, embedded (no side-set)
+//   bit4/5 = D2 pair (16/17)  -> TMDS lane 2 = red
+//   bit6/7 = D1 pair (18/19)  -> TMDS lane 1 = green
+// (Channel-to-lane mapping derived from the original 6-bit packing:
+//  d6 = (bR<<4)|(bG<<2)|(bB<<0) over pins [D0N,D0P,D1N,D1P,D2N,D2P], i.e.
+//  D0=B, D1=G, D2=R - the HDMI-standard lane assignment.)
+//
+// Each field carries one TMDS bit period: bit0 = TMDS value on the "N" pin,
+// bit1 = inverted value on the "P" pin (same pair convention as the original
+// 6-bit packing; pairs are complemented when HDMI_PIN_invert_diffpairs is set).
+// Field i carries TMDS bit (9-i). CK phase: fields with i >= 5 (TMDS bits
+// 0..4, the first five shifted out of each symbol) drive CK=0b10 (CKP=1)
+// exactly like the original "side 2" instructions; fields i < 5 (TMDS bits
+// 5..9) drive CK=0b01 (CKP=0) like the original "side 1", so the clock edge
+// still lands in the middle of the pixel.
+//
+// Output: 5 x 32-bit words (160 bits = 2 TMDS symbols = 2 pixels), transmitted
+// word0 first, LSB-first inside a word:
+//   word0=[f9 f8 f7 f6] word1=[f5 f4 f3 f2] word2=[f1 f0 f9' f8']
+//   word3=[f7' f6' f5' f4'] word4=[f3' f2' f1' f0']
+// (fX = symbol 1 fields, fX' = symbol 2; f9 - TMDS bit 0 - is shifted out first.)
+static void get_ser_diff_data(const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second, uint32_t out5[5]) {
+    uint8_t f[10];
+    for (int i = 0; i < 10; i++) {
+        uint8_t bG = (dataR >> (9 - i)) & 1;
+        uint8_t bR = (dataG >> (9 - i)) & 1;
+        uint8_t bB = (dataB >> (9 - i)) & 1;
+
+        bR |= (bR ^ 1) << 1;
+        bG |= (bG ^ 1) << 1;
+        bB |= (bB ^ 1) << 1;
+
+        if (HDMI_PIN_invert_diffpairs) {
+            bR ^= 0b11;
+            bG ^= 0b11;
+            bB ^= 0b11;
+        }
+
+        const uint8_t ck = (i >= 5) ? 0b10 : 0b01;
+        uint8_t d8;
+        if (HDMI_PIN_RGB_notBGR) {
+            // D0 pair = blue, D2 pair = red, D1 pair = green
+            d8 = (uint8_t)((bG << 6) | (bR << 4) | (ck << 2) | (bB << 0));
+        }
+        else {
+            d8 = (uint8_t)((bB << 6) | (bG << 4) | (ck << 2) | (bR << 0));
+        }
+        f[i] = d8;
+    }
+
+    // Repack to transmission order (TMDS bits 0..9 = fields f[9]..f[0]).
+    // Symbol 2 replicates symbol 1; for palette entries the data diff pairs of
+    // the second symbol are inverted (DC balance across repeated pixels),
+    // mirroring the original 64-bit XOR mask 0x0003ffffffffffffl (= bits
+    // 0..49), which flips exactly the data pairs of TMDS bits 0..7 (fields
+    // d9..d2) and leaves TMDS bits 8/9 - including the XNOR mode flag - and
+    // the clock pair untouched. Decode-preserving proof (TMDS decoder:
+    // D[0]=q[0], D[i]=q[i]^q[i-1]^mode, mode=q[9]): with q[0..7] inverted,
+    // D'[1..7] = (~q[i])^(~q[i-1])^q[9] = D[i] (XNOR/XOR invariant under
+    // double complement); only D[0] flips (invisible 1-LSB color change).
+    // Pixel A (seq[0..9]) is never touched.
+    static const uint8_t sym2_invert[10] = {
+        // index = TMDS bit in transmission order (0 first)
+        0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, 0xF3, // TMDS bits 0..7: invert G/R/B pairs
+        0x00,                                            // TMDS bit 8: keep
+        0x00                                             // TMDS bit 9 (XNOR flag): keep
+    };
+    uint8_t seq[20];
+    for (int k = 0; k < 10; k++) {
+        const uint8_t v = f[9 - k];
+        seq[k] = v;
+        seq[10 + k] = (uint8_t)(invert_second ? (v ^ sym2_invert[k]) : v);
+    }
+    for (int w = 0; w < 5; w++) {
+        out5[w] = (uint32_t)seq[4 * w] | ((uint32_t)seq[4 * w + 1] << 8) |
+                  ((uint32_t)seq[4 * w + 2] << 16) | ((uint32_t)seq[4 * w + 3] << 24);
+    }
+}
+
+// Fill one color entry (CONV_WORDS_PER_COLOR words; words 5..7 unused)
+static void write_conv_entry(uint32_t *entry, const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second) {
+    get_ser_diff_data(dataR, dataG, dataB, invert_second, entry);
+    entry[5] = 0;
+    entry[6] = 0;
+    entry[7] = 0;
+}
+#else
+//конвертор TMDS packing (6-bit fields, clock via PIO side-set)
 static uint64_t get_ser_diff_data(const uint16_t dataR, const uint16_t dataG, const uint16_t dataB) {
     uint64_t out64 = 0;
     for (int i = 0; i < 10; i++) {
         out64 <<= 6;
         if (i == 5) out64 <<= 2;
-#ifdef BOARD_PC
-        uint8_t bG = (dataR >> (9 - i)) & 1;
-        uint8_t bR = (dataG >> (9 - i)) & 1;
-#else
         uint8_t bR = (dataR >> (9 - i)) & 1;
         uint8_t bG = (dataG >> (9 - i)) & 1;
-#endif
         uint8_t bB = (dataB >> (9 - i)) & 1;
 
         bR |= (bR ^ 1) << 1;
@@ -240,6 +393,15 @@ static uint64_t get_ser_diff_data(const uint16_t dataR, const uint16_t dataG, co
     }
     return out64;
 }
+
+// M1/M2: one color entry = 2 x 64-bit words; the second symbol inverts the
+// diff pairs of the first (DC balance across repeated pixels).
+static void write_conv_entry(uint32_t *entry, const uint16_t dataR, const uint16_t dataG, const uint16_t dataB, bool invert_second) {
+    uint64_t* e64 = (uint64_t *)entry;
+    e64[0] = get_ser_diff_data(dataR, dataG, dataB);
+    e64[1] = invert_second ? (e64[0] ^ 0x0003ffffffffffffl) : e64[0];
+}
+#endif
 
 //конвертор TMDS
 static uint tmds_encoder(const uint8_t d8) {
@@ -468,7 +630,14 @@ static inline bool hdmi_init() {
     offs_prg0 = pio_add_program(PIO_VIDEO, &program_PIO_HDMI);
     MII_DEBUG_PRINTF("HDMI: PIO programs loaded at offsets %u and %u\n", offs_prg0, offs_prg1);
     
+    // PIO X register holds base address for palette lookup (front buffer)
+    // BOARD_PC (Olimex): table is 8KiB-aligned and addressed with (base >> 13)
+    // in 19 bits (matching "in x, 19" in the conv program); M1/M2 keep (base >> 12).
+#ifdef BOARD_PC
+    pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t)conv_color >> 13));
+#else
     pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t)conv_color >> 12));
+#endif
     MII_DEBUG_PRINTF("HDMI: conv_color table at %p\n", conv_color);
 
     //заполнение палитры (skip only sync control 240-243, but initialize 244-254)
@@ -480,24 +649,17 @@ static inline bool hdmi_init() {
     }
 
     //240-243 служебные данные(синхра) напрямую вносим в массив -конвертер
-    uint64_t* conv_color64 = (uint64_t *)conv_color;
+    // (second symbol NOT inverted for sync/control codes)
     const uint16_t b0 = 0b1101010100;
     const uint16_t b1 = 0b0010101011;
     const uint16_t b2 = 0b0101010100;
     const uint16_t b3 = 0b1010101011;
     const int base_inx = BASE_HDMI_CTRL_INX;
 
-    conv_color64[2 * base_inx + 0] = get_ser_diff_data(b0, b0, b3);
-    conv_color64[2 * base_inx + 1] = get_ser_diff_data(b0, b0, b3);
-
-    conv_color64[2 * (base_inx + 1) + 0] = get_ser_diff_data(b0, b0, b2);
-    conv_color64[2 * (base_inx + 1) + 1] = get_ser_diff_data(b0, b0, b2);
-
-    conv_color64[2 * (base_inx + 2) + 0] = get_ser_diff_data(b0, b0, b1);
-    conv_color64[2 * (base_inx + 2) + 1] = get_ser_diff_data(b0, b0, b1);
-
-    conv_color64[2 * (base_inx + 3) + 0] = get_ser_diff_data(b0, b0, b0);
-    conv_color64[2 * (base_inx + 3) + 1] = get_ser_diff_data(b0, b0, b0);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 0)], b0, b0, b3, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 1)], b0, b0, b2, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 2)], b0, b0, b1, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 3)], b0, b0, b0, false);
 
     //настройка PIO SM для конвертации
 
@@ -512,6 +674,24 @@ static inline bool hdmi_init() {
     c_c = pio_get_default_sm_config();
     sm_config_set_wrap(&c_c, offs_prg0, offs_prg0 + (program_PIO_HDMI.length - 1));
 
+#ifdef BOARD_PC
+    // BOARD_PC (Olimex): NO side-set - the clock pair is embedded in the
+    // serialized data (bits 2/3 of each 8-bit field). All 8 HDMI pins
+    // (12..19) are plain PIO outputs with the same pad settings as M1/M2
+    // (12 mA drive, fast slew).
+    for (int i = 0; i < 8; i++) {
+        pio_gpio_init(PIO_VIDEO, HDMI_BASE_PIN + i);
+        gpio_set_drive_strength(HDMI_BASE_PIN + i, GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(HDMI_BASE_PIN + i, GPIO_SLEW_RATE_FAST);
+    }
+    // Idle CK pair high (same idle state as the M1/M2 side-set setup)
+    pio_sm_set_pins_with_mask(PIO_VIDEO, SM_video, 3u << HDMI_PIN_CKN, 3u << HDMI_PIN_CKN);
+    pio_sm_set_pindirs_with_mask(PIO_VIDEO, SM_video, 3u << HDMI_PIN_CKN, 3u << HDMI_PIN_CKN);
+    // All 8 serializer pins are outputs
+    pio_sm_set_consecutive_pindirs(PIO_VIDEO, SM_video, HDMI_BASE_PIN, 8, true);
+    //конфигурация пинов на выход
+    sm_config_set_out_pins(&c_c, HDMI_BASE_PIN, 8);
+#else
     //настройка side set
     sm_config_set_sideset_pins(&c_c,beginHDMI_PIN_clk);
     sm_config_set_sideset(&c_c, 2,false,false);
@@ -545,9 +725,15 @@ static inline bool hdmi_init() {
     pio_sm_set_consecutive_pindirs(PIO_VIDEO, SM_video, beginHDMI_PIN_data, 6, true);
     //конфигурация пинов на выход
     sm_config_set_out_pins(&c_c, beginHDMI_PIN_data, 6);
+#endif
 
     //
+#ifdef BOARD_PC
+    // 4 fields x 8 bits = 32 bits per pulled word (autopull)
+    sm_config_set_out_shift(&c_c, true, true, 32);
+#else
     sm_config_set_out_shift(&c_c, true, true, 30);
+#endif
     sm_config_set_fifo_join(&c_c, PIO_FIFO_JOIN_TX);
 
     int hdmi_hz = video_mode.freq;
@@ -556,8 +742,9 @@ static inline bool hdmi_init() {
     pio_sm_set_enabled(PIO_VIDEO, SM_video, true);
 
     //настройки DMA
-    dma_lines[0] = &conv_color[1024];
-    dma_lines[1] = &conv_color[1124];
+    // Line buffers sit right after the conversion table (100 words apart)
+    dma_lines[0] = &conv_color[CONV_TABLE_WORDS];
+    dma_lines[1] = &conv_color[CONV_TABLE_WORDS + 100];
 
     //основной рабочий канал
     dma_channel_config cfg_dma = dma_channel_get_default_config(dma_chan);
@@ -624,7 +811,11 @@ static inline bool hdmi_init() {
         &cfg_dma,
         &PIO_VIDEO->txf[SM_video], // Write address
         &conv_color[0], // read address
+#ifdef BOARD_PC
+        5, // 5 words per color lookup: 2 symbols x 10 fields x 8 bits = 160 bits
+#else
         4, //
+#endif
         false // Don't start yet
     );
 
@@ -707,12 +898,13 @@ void graphics_set_palette_hdmi(uint8_t i, uint32_t color888) {
         return; // Don't set hardware palette for these indices
     }
 
-    uint64_t* conv_color64 = (uint64_t *)conv_color;
     const uint8_t R = (color888 >> 16) & 0xff;
     const uint8_t G = (color888 >> 8) & 0xff;
     const uint8_t B = (color888 >> 0) & 0xff;
-    conv_color64[i * 2] = get_ser_diff_data(tmds_encoder(R), tmds_encoder(G), tmds_encoder(B));
-    conv_color64[i * 2 + 1] = conv_color64[i * 2] ^ 0x0003ffffffffffffl;
+    // The second symbol inverts the data diff pairs of the first (DC balance
+    // across repeated pixels) - write_conv_entry handles both geometries.
+    write_conv_entry(&conv_color[i * CONV_WORDS_PER_COLOR],
+                     tmds_encoder(R), tmds_encoder(G), tmds_encoder(B), true);
 };
 
 #define RGB888(r, g, b) ((r<<16) | (g << 8 ) | b )
@@ -765,24 +957,17 @@ void graphics_set_bgcolor_hdmi(uint32_t color888) //определяем зар�
 
 void graphics_restore_sync_colors(void) {
     // Restore HDMI sync control colors after palette updates
-    uint64_t* conv_color64 = (uint64_t *)conv_color;
+    // (second symbol NOT inverted for sync/control codes)
     const uint16_t b0 = 0b1101010100;
     const uint16_t b1 = 0b0010101011;
     const uint16_t b2 = 0b0101010100;
     const uint16_t b3 = 0b1010101011;
     const int base_inx = BASE_HDMI_CTRL_INX;
 
-    conv_color64[2 * base_inx + 0] = get_ser_diff_data(b0, b0, b3);
-    conv_color64[2 * base_inx + 1] = get_ser_diff_data(b0, b0, b3);
-
-    conv_color64[2 * (base_inx + 1) + 0] = get_ser_diff_data(b0, b0, b2);
-    conv_color64[2 * (base_inx + 1) + 1] = get_ser_diff_data(b0, b0, b2);
-
-    conv_color64[2 * (base_inx + 2) + 0] = get_ser_diff_data(b0, b0, b1);
-    conv_color64[2 * (base_inx + 2) + 1] = get_ser_diff_data(b0, b0, b1);
-
-    conv_color64[2 * (base_inx + 3) + 0] = get_ser_diff_data(b0, b0, b0);
-    conv_color64[2 * (base_inx + 3) + 1] = get_ser_diff_data(b0, b0, b0);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 0)], b0, b0, b3, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 1)], b0, b0, b2, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 2)], b0, b0, b1, false);
+    write_conv_entry(&conv_color[CONV_WORDS_PER_COLOR * (base_inx + 3)], b0, b0, b0, false);
 }
 
 // Wrappers for existing API

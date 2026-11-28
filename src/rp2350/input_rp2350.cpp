@@ -19,6 +19,16 @@ extern "C" {
 #include "pico/stdlib.h"
 #include "nespad/nespad.h"
 
+// NES/SNES gamepad enable switch (board_config.h). Boards whose pad pins
+// conflict with other functions set NESPAD_ENABLED=0 (BOARD_PC: pad LATCH
+// = GPIO9 = SD card CS on the Olimex Rev.A1 netlist). When disabled, the
+// PIO SM is never configured, nespad_read() is skipped, and nespad_state/
+// nespad_state2 stay 0 (map_nes_to_c64() then reports all buttons
+// released, i.e. identical to an unplugged pad).
+#ifndef NESPAD_ENABLED
+#define NESPAD_ENABLED 1
+#endif
+
 #if ENABLE_PS2_KEYBOARD
 #include "ps2kbd/ps2kbd_wrapper.h"
 #endif
@@ -60,9 +70,11 @@ void disk_ui_cancel_action(void);
 // Disk loader functions
 const char *disk_loader_get_path(int index);
 void c64_mount_disk(const uint8_t *data, uint32_t size, const char *filename);
+void c64_mount_disk9(const char *filename);  // Mount disk image as device 9
 void c64_load_file(const char *filename);  // Load file and auto-run (D64/PRG/CRT)
 void c64_load_cartridge(const char *filename);  // Load CRT cartridge
 void c64_unmount_disk(void);
+void c64_unmount_disk9(void);
 void c64_eject_cartridge(void);
 }
 
@@ -408,8 +420,11 @@ void input_rp2350_init(void)
     // Default to joystick port 2 (most games use this)
     input_state.joy_port = 2;
 
-    // Initialize gamepad
+    // Initialize gamepad (skipped on boards with NESPAD_ENABLED=0, where the
+    // upstream pad pins conflict with another function - see board_config.h)
+#if NESPAD_ENABLED
     nespad_begin(CPU_CLOCK_MHZ * 1000, NESPAD_GPIO_CLK, NESPAD_GPIO_DATA, NESPAD_GPIO_LATCH);
+#endif
 
 #if ENABLE_PS2_KEYBOARD
     // Initialize PS/2 keyboard
@@ -648,10 +663,14 @@ void input_rp2350_poll_no_c64_acts()
                                 c64_eject_cartridge();
                                 MII_DEBUG_PRINTF("Loading disk: %s\n", path);
                                 c64_load_file(path);
-                            } else {
-                                // Mount (just insert disk)
+                            } else if (action == 1) {
+                                // Mount as drive 8 (just insert disk)
                                 MII_DEBUG_PRINTF("Mounting disk: %s\n", path);
                                 c64_mount_disk(NULL, 0, path);
+                            } else {
+                                // Mount as drive 9 (second drive)
+                                MII_DEBUG_PRINTF("Mounting disk as drive 9: %s\n", path);
+                                c64_mount_disk9(path);
                             }
                             disk_ui_confirm_action();
                         }
@@ -720,7 +739,11 @@ void input_rp2350_poll_no_c64_acts()
 
 // Ctrl+Alt+Delete triggers C64 reset
     static bool reset_combo_was_active = false;
+#if ENABLE_PS2_KEYBOARD
     bool reset_combo = ps2kbd_is_reset_combo();
+#else
+    bool reset_combo = false;
+#endif
 #ifdef USB_HID_ENABLED
     reset_combo = reset_combo || usbhid_wrapper_is_reset_combo();
 #endif
@@ -728,6 +751,7 @@ void input_rp2350_poll_no_c64_acts()
         if (!reset_combo_was_active) {
             MII_DEBUG_PRINTF("Ctrl+Alt+Del: C64 Reset\n");
             c64_unmount_disk();
+            c64_unmount_disk9();
             c64_eject_cartridge();
             c64_reset();
         }
@@ -744,7 +768,7 @@ void input_rp2350_poll_no_c64_acts()
     unsigned char usb_key;
     while (usbhid_wrapper_get_key(&usb_pressed, &usb_key)) {
         if (usb_key == 0xF9) {  // F9
-            if (pressed && !f9_was_pressed) {
+            if (usb_pressed && !f9_was_pressed) {
                 input_state.joy_port = (input_state.joy_port == 1) ? 2 : 1;
                 if (input_state.joy_port == 2) {
                     MII_DEBUG_PRINTF("Gamepads: Pad1->Port2, Pad2->Port1 (default)\n");
@@ -752,7 +776,7 @@ void input_rp2350_poll_no_c64_acts()
                     MII_DEBUG_PRINTF("Gamepads: Pad1->Port1, Pad2->Port2 (swapped)\n");
                 }
             }
-            f9_was_pressed = pressed;
+            f9_was_pressed = usb_pressed;
             continue;
         }
         // F10 toggles disk UI
@@ -804,15 +828,15 @@ void input_rp2350_poll_no_c64_acts()
                         disk_ui_select();
                     } else if (usb_key == 0x1B) {  // Escape - close UI
                         disk_ui_hide();
-                    } else if (key == 'D') {
+                    } else if (usb_key == 'D') {
                         disk_ui_delete();
-                    } else if (key == 0xE4) {  // Home
+                    } else if (usb_key == 0xE4) {  // Home
                         disk_ui_home();
-                    } else if (key == 0xE5) {  // End
+                    } else if (usb_key == 0xE5) {  // End
                         disk_ui_end();
-                    } else if (key == 0xE2) {  // PageUp
+                    } else if (usb_key == 0xE2) {  // PageUp
                         disk_ui_page_up();
-                    } else if (key == 0xE6) {  // PageDown
+                    } else if (usb_key == 0xE6) {  // PageDown
                         disk_ui_page_down();
                     }
                 } else if (state == DISK_UI_SELECT_ACTION) {
@@ -830,10 +854,14 @@ void input_rp2350_poll_no_c64_acts()
                                 // Load (run the disk/PRG)
                                 MII_DEBUG_PRINTF("Loading disk: %s\n", path);
                                 c64_load_file(path);
-                            } else {
-                                // Mount (just insert disk)
+                            } else if (action == 1) {
+                                // Mount as drive 8 (just insert disk)
                                 MII_DEBUG_PRINTF("Mounting disk: %s\n", path);
                                 c64_mount_disk(NULL, 0, path);
+                            } else {
+                                // Mount as drive 9 (second drive)
+                                MII_DEBUG_PRINTF("Mounting disk as drive 9: %s\n", path);
+                                c64_mount_disk9(path);
                             }
                             disk_ui_confirm_action();
                         }
@@ -898,8 +926,11 @@ void input_rp2350_poll_no_c64_acts()
     }
 #endif
 
-    // Poll both NES gamepads
+    // Poll both NES gamepads (skipped when the pad is disabled for the
+    // board - see NESPAD_ENABLED above)
+#if NESPAD_ENABLED
     nespad_read();
+#endif
 
     // Map NES pad to C64 joystick format
     // NES button masks (from nespad.h):

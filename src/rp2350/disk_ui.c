@@ -458,14 +458,14 @@ int disk_ui_get_state(void) {
 
 void disk_ui_action_up(void) {
     if (ui_state == DISK_UI_SELECT_ACTION) {
-        selected_action = (selected_action > 0) ? selected_action - 1 : 1;
+        selected_action = (selected_action > 0) ? selected_action - 1 : 2;
         ui_dirty = true;
     }
 }
 
 void disk_ui_action_down(void) {
     if (ui_state == DISK_UI_SELECT_ACTION) {
-        selected_action = (selected_action < 1) ? selected_action + 1 : 0;
+        selected_action = (selected_action < 2) ? selected_action + 1 : 0;
         ui_dirty = true;
     }
 }
@@ -527,7 +527,7 @@ bool disk_ui_handle_key(uint8_t key) {
 static void draw_action_dialog() {
     // Action dialog dimensions - smaller centered box
     int dlg_width = 160;
-    int dlg_height = 70;
+    int dlg_height = 78;
     int dlg_x = UI_X + (UI_WIDTH - dlg_width) / 2;
     int dlg_y = UI_Y + (UI_HEIGHT - dlg_height) / 2;
 
@@ -548,9 +548,13 @@ static void draw_action_dialog() {
     draw_menu_item(content_x, content_y, item_width,
                    "Load (Run)", 20, selected_action == 0);
 
-    // Draw "Mount" option
+    // Draw "Mount" option (drive 8)
     draw_menu_item(content_x, content_y + LINE_HEIGHT + 2, item_width,
                    "Mount (Insert)", 20, selected_action == 1);
+
+    // Draw "Mount 9" option (second drive)
+    draw_menu_item(content_x, content_y + 2 * (LINE_HEIGHT + 2), item_width,
+                   "Mount 9 (2nd drive)", 20, selected_action == 2);
 
     // Draw footer
     int footer_y = dlg_y + dlg_height - LINE_HEIGHT - 2;

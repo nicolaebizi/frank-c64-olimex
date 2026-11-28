@@ -135,6 +135,20 @@ option(UART_ENABLED "Enable USB HID Host for keyboard/gamepad" OFF)
 # Use Frodo Lite (line-based) instead of Frodo SC (cycle-accurate) for better performance
 option(FRODO_LITE "Use Frodo Lite (line-based emulation)" ON)
 
+# BOARD_PC (Olimex RP2350PC, Rev.A1, RP2350B QFN-80) platform rules:
+#   - GPIO0/1 = UEXT1 debug UART -> PS/2 keyboard is NOT wired there and must
+#     never be initialized (ps2kbd stays compiled/linked, just unused).
+#   - Input is USB HID over the onboard USB port (native RP2350 host
+#     controller); USB CDC stdio is mutually exclusive with USB HID host and
+#     stays disabled (pico_enable_stdio_usb 0 below).
+#   - stdio UART debug console on GP0/GP1 (UEXT1) is the primary debug
+#     channel, so UART_ENABLED defaults to ON for this board.
+if(BOARD_VARIANT STREQUAL "PC")
+    set(PS2_KEYBOARD_ENABLED OFF)
+    set(UART_ENABLED ON)
+    message(STATUS "BOARD_VARIANT=PC (Olimex RP2350PC): PS/2 disabled (GPIO0/1 = UEXT1 UART), stdio UART enabled on GP0/GP1")
+endif()
+
 message(STATUS "FRANK C64 - Commodore 64 Emulator (Frodo4) for RP2040/RP2350")
 if (PSRAM_SPEED)
     message(STATUS "Board: ${BOARD_VARIANT}, CPU: ${CPU_SPEED} MHz, PSRAM: ${PSRAM_SPEED} MHz, Voltage: ${CPU_VOLTAGE}")

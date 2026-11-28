@@ -391,6 +391,36 @@ void C64::MountDrive1(const char *path)
     // Tape not supported on RP2350
 }
 
+/*
+ *  Mount disk image as device 9 (second drive, DOS-level ImageDrive).
+ *  The Frodo IEC core natively supports devices 8..11 via DrivePath[1].
+ *  Emul1541Proc is left untouched (DOS-level emulation in use on RP2350).
+ */
+void C64::MountDrive9(const char *path)
+{
+    MII_DEBUG_PRINTF("MountDrive9: path=%s\n", path);
+
+    auto prefs = ThePrefs;
+    prefs.DrivePath[1] = path;
+
+    NewPrefs(&prefs);   // IEC::NewPrefs recreates drive[1] (device 9)
+    ThePrefs = prefs;
+}
+
+void C64::UnmountDrive9()
+{
+    MII_DEBUG_PRINTF("UnmountDrive9\n");
+
+    auto prefs = ThePrefs;
+    prefs.DrivePath[1].clear();
+
+    NewPrefs(&prefs);   // IEC::NewPrefs deletes drive[1] (device not present)
+    ThePrefs = prefs;
+
+    // Bring IEC lines back to sane state
+    TheIEC->Reset();
+}
+
 
 void C64::InsertCartridge(const std::string &path)
 {
@@ -721,6 +751,23 @@ void c64_mount_disk(const uint8_t *data, uint32_t size, const char *filename)
 void c64_unmount_disk(void) {
     if (TheC64)
         TheC64->UnmountDrive8();
+}
+
+/*
+ *  Mount a disk image as device 9 (second drive, DOS-level IEC emulation)
+ */
+void c64_mount_disk9(const char *filename)
+{
+    if (!TheC64) return;
+
+    MII_DEBUG_PRINTF("c64_mount_disk9: %s\n", filename);
+
+    TheC64->MountDrive9(filename);
+}
+
+void c64_unmount_disk9(void) {
+    if (TheC64)
+        TheC64->UnmountDrive9();
 }
 
 void c64_eject_cartridge(void)
